@@ -1,0 +1,65 @@
+name: APK bauen
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Quellcode holen
+        uses: actions/checkout@v4
+
+      - name: Java 17 einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK vorbereiten
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          # AGP 8.6 erwartet standardmaessig Build-Tools 34.0.0, compileSdk 35 braucht 35.0.0.
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" \
+                        "build-tools;34.0.0" "build-tools;35.0.0" > /dev/null
+
+      - name: Gradle einrichten
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: APK bauen
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: APK als Artefakt sichern
+        uses: actions/upload-artifact@v4
+        with:
+          name: tonbruecke-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Fehlerbericht sichern
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fehlerbericht
+          path: |
+            app/build/reports/
+            build/reports/
+          if-no-files-found: ignore
+
+      - name: Zum Herunterladen veröffentlichen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mv app/build/outputs/apk/debug/app-debug.apk tonbruecke.apk
+          gh release delete tonbruecke-aktuell --yes --cleanup-tag 2>/dev/null || true
+          gh release create tonbruecke-aktuell tonbruecke.apk \
+            --title "Tonbrücke – aktueller Build" \
+            --notes "Automatisch gebaut aus Commit $GITHUB_SHA"

@@ -1,0 +1,411 @@
+package de.tonbruecke.app
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.os.Build
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/**
+ * Haelt die Aufnahmekette offen: liest vom gewaehlten Eingang und schreibt den
+ * Ton parallel in eine WAV-Datei und auf den gewaehlten Ausgang.
+ *
+ * Prozessweiter Singleton, damit UI und Vordergrund-Dienst denselben Zustand sehen.
+ */
+object AudioEngine {
+
+    private const val TAG = "AudioEngine"
+
+    data class Status(
+        val chainOpen: Boolean = false,
+        val recording: Boolean = false,
+        val monitoring: Boolean = false,
+        val sampleRate: Int = 0,
+        val channelCount: Int = 0,
+        val elapsedMs: Long = 0,
+        val peakLeft: Float = 0f,
+        val peakRight: Float = 0f,
+        val clipped: Boolean = false,
+        val droppedChunks: Long = 0,
+        val currentFile: String? = null,
+        val message: String? = null
+    )
+
+    private val _status = MutableStateFlow(Status())
+    val status: StateFlow<Status> = _status.asStateFlow()
+
+    /** Eingangsverstaerkung, 1.0 = unveraendert. */
+    @Volatile var inputGain: Float = 1.0f
+
+    /** Lautstaerke der Live-Ausgabe, 0.0 bis 1.0. */
+    var monitorVolume: Float = 0.8f
+        set(value) {
+            field = value.coerceIn(0f, 1f)
+            track?.setVolume(field)
+        }
+
+    @Volatile private var recorder: AudioRecord? = null
+    @Volatile private var track: AudioTrack? = null
+    private var worker: Thread? = null
+    @Volatile private var writer: WavWriter? = null
+
+    @Volatile private var active = false
+    @Volatile private var monitorOn = false
+    @Volatile private var scoRequested = false
+
+    private val candidateRates = intArrayOf(48000, 44100, 32000, 16000)
+
+    // ---------------------------------------------------------------- Kette
+
+    /**
+     * Oeffnet Eingang und Ausgang. Gibt eine Fehlermeldung zurueck oder null bei Erfolg.
+     */
+    @SuppressLint("MissingPermission")
+    fun openChain(
+        context: Context,
+        input: AudioDeviceItem,
+        output: AudioDeviceItem,
+        monitor: Boolean
+    ): String? {
+        if (active) return null
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+        prepareScoIfNeeded(am, input)
+
+        val setup = negotiate(input) ?: run {
+            releaseSco(am)
+            return "Der Eingang lässt sich mit keiner gängigen Abtastrate öffnen. " +
+                "Ist das Gerät noch angesteckt und von keiner anderen App belegt?"
+        }
+
+        val rec = setup.record
+        if (input.info != null) {
+            val ok = rec.setPreferredDevice(input.info)
+            if (!ok) Log.w(TAG, "Eingang ${input.name} konnte nicht fest zugewiesen werden")
+        }
+
+        val outTrack = try {
+            buildTrack(setup.sampleRate, setup.channelCount, output)
+        } catch (t: Throwable) {
+            rec.release()
+            releaseSco(am)
+            return "Der Ausgang lässt sich nicht öffnen: ${t.message}"
+        }
+
+        recorder = rec
+        track = outTrack
+        monitorOn = monitor
+        active = true
+
+        try {
+            rec.startRecording()
+        } catch (t: Throwable) {
+            closeChain(context)
+            return "Aufnahme konnte nicht gestartet werden: ${t.message}"
+        }
+        if (monitor) outTrack.play()
+
+        _status.value = _status.value.copy(
+            chainOpen = true,
+            monitoring = monitor,
+            sampleRate = setup.sampleRate,
+            channelCount = setup.channelCount,
+            droppedChunks = 0,
+            message = null
+        )
+
+        worker = Thread({ loop(setup.chunkBytes) }, "tonbruecke-io").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+        return null
+    }
+
+    fun closeChain(context: Context) {
+        active = false
+        worker?.join(1500)
+        worker = null
+
+        stopRecordingInternal()
+
+        try { recorder?.stop() } catch (_: Throwable) {}
+        recorder?.release()
+        recorder = null
+
+        try { track?.stop() } catch (_: Throwable) {}
+        track?.release()
+        track = null
+
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        releaseSco(am)
+
+        _status.value = Status(message = _status.value.message)
+    }
+
+    // ------------------------------------------------------------ Aufnahme
+
+    fun startRecording(dir: File): String? {
+        val s = _status.value
+        if (!s.chainOpen) return "Die Aufnahmekette ist nicht offen."
+        if (writer != null) return null
+        if (!dir.exists()) dir.mkdirs()
+        val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.GERMANY).format(Date())
+        val file = File(dir, "Aufnahme_$stamp.wav")
+        return try {
+            writer = WavWriter(file, s.sampleRate, s.channelCount)
+            _status.value = s.copy(recording = true, currentFile = file.name, elapsedMs = 0)
+            null
+        } catch (t: Throwable) {
+            "Datei konnte nicht angelegt werden: ${t.message}"
+        }
+    }
+
+    fun stopRecording(): File? {
+        val f = stopRecordingInternal()
+        _status.value = _status.value.copy(recording = false, currentFile = null, elapsedMs = 0)
+        return f
+    }
+
+    private fun stopRecordingInternal(): File? {
+        val w = writer ?: return null
+        writer = null
+        return try {
+            w.close()
+            w.file
+        } catch (t: Throwable) {
+            Log.e(TAG, "WAV schliessen fehlgeschlagen", t)
+            null
+        }
+    }
+
+    fun setMonitoring(on: Boolean) {
+        monitorOn = on
+        val t = track ?: return
+        try {
+            if (on) t.play() else { t.pause(); t.flush() }
+        } catch (_: Throwable) {}
+        _status.value = _status.value.copy(monitoring = on)
+    }
+
+    // ------------------------------------------------------------- Interna
+
+    private class Setup(
+        val record: AudioRecord,
+        val sampleRate: Int,
+        val channelCount: Int,
+        val chunkBytes: Int
+    )
+
+    @SuppressLint("MissingPermission")
+    private fun negotiate(input: AudioDeviceItem): Setup? {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.UNPROCESSED,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        )
+        // Bevorzugt stereo, damit USB-Interfaces beide Kanaele liefern.
+        val masks = intArrayOf(AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO)
+
+        for (rate in candidateRates) {
+            for (mask in masks) {
+                val minBuf = AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
+                if (minBuf <= 0) continue
+                val channelCount = if (mask == AudioFormat.CHANNEL_IN_STEREO) 2 else 1
+                // rund 20 ms pro Lesevorgang, mindestens der Systemwert
+                val chunk = max(minBuf, rate * channelCount * 2 / 50)
+                val bufferSize = chunk * 4
+
+                for (source in sources) {
+                    val rec = try {
+                        AudioRecord(source, rate, mask, AudioFormat.ENCODING_PCM_16BIT, bufferSize)
+                    } catch (t: Throwable) {
+                        null
+                    }
+                    if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                        return Setup(rec, rate, channelCount, chunk)
+                    }
+                    rec?.release()
+                }
+            }
+        }
+        return null
+    }
+
+    private fun buildTrack(rate: Int, channelCount: Int, output: AudioDeviceItem): AudioTrack {
+        val outMask = if (channelCount == 2) AudioFormat.CHANNEL_OUT_STEREO
+        else AudioFormat.CHANNEL_OUT_MONO
+        val minOut = AudioTrack.getMinBufferSize(rate, outMask, AudioFormat.ENCODING_PCM_16BIT)
+        val bufferSize = max(minOut, rate * channelCount * 2 / 25) * 2
+
+        val t = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(outMask)
+                    .build()
+            )
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(bufferSize)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build()
+
+        if (output.info != null) t.setPreferredDevice(output.info)
+        t.setVolume(monitorVolume)
+        return t
+    }
+
+    private fun loop(chunkBytes: Int) {
+        val buf = ByteArray(chunkBytes)
+        var dropped = 0L
+        var lastUi = 0L
+
+        while (active) {
+            val rec = recorder ?: break
+            val read = try {
+                rec.read(buf, 0, buf.size)
+            } catch (t: Throwable) {
+                -1
+            }
+            if (read <= 0) {
+                if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_DEAD_OBJECT) {
+                    _status.value = _status.value.copy(
+                        message = "Der Eingang wurde getrennt. Aufnahme wurde beendet."
+                    )
+                    active = false
+                }
+                continue
+            }
+
+            val gain = inputGain
+            if (gain != 1.0f) applyGain(buf, read, gain)
+
+            var peakL = 0f
+            var peakR = 0f
+            var clip = false
+            var i = 0
+            val stereo = _status.value.channelCount == 2
+            while (i + 1 < read) {
+                val v = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
+                val a = abs(v) / 32768f
+                if (a >= 0.999f) clip = true
+                if (!stereo || (i / 2) % 2 == 0) { if (a > peakL) peakL = a }
+                else { if (a > peakR) peakR = a }
+                i += 2
+            }
+
+            // Live-Ausgabe: nicht blockierend, damit ein langsamer Bluetooth-Puffer
+            // niemals die Aufnahme ausbremst. Im Zweifel gehen Monitor-Samples verloren,
+            // die Datei bleibt vollstaendig.
+            if (monitorOn) {
+                val t = track
+                if (t != null) {
+                    val written = try {
+                        t.write(buf, 0, read, AudioTrack.WRITE_NON_BLOCKING)
+                    } catch (_: Throwable) {
+                        0
+                    }
+                    if (written < read) dropped++
+                }
+            }
+
+            val w = writer
+            if (w != null) {
+                try {
+                    w.write(buf, read)
+                } catch (t: Throwable) {
+                    _status.value = _status.value.copy(
+                        message = "Schreiben fehlgeschlagen: ${t.message}"
+                    )
+                    stopRecordingInternal()
+                }
+            }
+
+            val now = System.currentTimeMillis()
+            if (now - lastUi > 60) {
+                lastUi = now
+                val cur = _status.value
+                _status.value = cur.copy(
+                    peakLeft = peakL,
+                    peakRight = if (stereo) peakR else peakL,
+                    clipped = clip,
+                    droppedChunks = dropped,
+                    elapsedMs = writer?.durationMs() ?: 0,
+                    recording = writer != null
+                )
+            }
+        }
+    }
+
+    private fun applyGain(buf: ByteArray, length: Int, gain: Float) {
+        var i = 0
+        while (i + 1 < length) {
+            val v = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
+            val scaled = (v * gain).roundToInt().coerceIn(-32768, 32767)
+            buf[i] = (scaled and 0xFF).toByte()
+            buf[i + 1] = ((scaled shr 8) and 0xFF).toByte()
+            i += 2
+        }
+    }
+
+    // Bluetooth-Headset-Mikrofone laufen nur ueber SCO, nicht ueber A2DP.
+    private fun prepareScoIfNeeded(am: AudioManager, input: AudioDeviceItem) {
+        if (!input.isBluetoothSco) return
+        scoRequested = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            input.info?.let { am.setCommunicationDevice(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            am.startBluetoothSco()
+            @Suppress("DEPRECATION")
+            am.isBluetoothScoOn = true
+        }
+    }
+
+    private fun releaseSco(am: AudioManager) {
+        if (!scoRequested) return
+        scoRequested = false
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                am.isBluetoothScoOn = false
+                @Suppress("DEPRECATION")
+                am.stopBluetoothSco()
+            }
+        } catch (_: Throwable) {}
+    }
+
+    fun clearMessage() {
+        _status.value = _status.value.copy(message = null)
+    }
+
+    /** Nur fuer Geraete-Typen relevant: A2DP hat eine spuerbare Verzoegerung. */
+    fun latencyHint(output: AudioDeviceItem): String? = when {
+        output.isBluetoothA2dp -> "Bluetooth überträgt gepuffert – rechne mit etwa 150–250 ms Verzögerung."
+        output.isBluetoothSco -> "Bluetooth-Freisprechprofil: geringere Verzögerung, aber nur Telefonqualität."
+        else -> null
+    }
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path
+        name="aufnahmen"
+        path="Music/" />
+    <files-path
+        name="aufnahmen_intern"
+        path="." />
+</paths>
