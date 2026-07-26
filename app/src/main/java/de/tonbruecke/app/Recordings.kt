@@ -26,7 +26,9 @@ object Recordings {
     }
 
     fun list(context: Context): List<Recording> =
-        dir(context).listFiles { f -> f.isFile && f.extension.equals("wav", true) }
+        dir(context).listFiles { f ->
+            f.isFile && RecordFormat.extensions.contains(f.extension.lowercase())
+        }
             ?.sortedByDescending { it.lastModified() }
             ?.map {
                 Recording(
@@ -43,7 +45,7 @@ object Recordings {
             context, "${context.packageName}.fileprovider", file
         )
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "audio/wav"
+            type = RecordFormat.forFile(file.name)?.mimeType ?: "audio/*"
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -73,7 +75,9 @@ class Player {
         mp = MediaPlayer().apply {
             setDataSource(file.absolutePath)
             setOnCompletionListener {
-                stop()
+                // this@Player, sonst traefe stop() den MediaPlayer statt uns
+                // selbst und der Zustand bliebe auf "spielt gerade".
+                this@Player.stop()
                 onFinished()
             }
             prepare()

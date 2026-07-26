@@ -42,6 +42,10 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+    // Android bringt keinen MP3-Kodierer mit. jump3r ist LAME in reinem Java,
+    // ohne eigene Abhaengigkeiten und ohne NDK-Baustufe.
+    implementation("de.sciss:jump3r:1.0.5")
+
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")

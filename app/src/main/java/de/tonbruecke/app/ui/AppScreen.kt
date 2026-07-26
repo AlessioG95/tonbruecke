@@ -45,13 +45,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -64,14 +64,20 @@ import de.tonbruecke.app.AudioDevices
 import de.tonbruecke.app.AudioEngine
 import de.tonbruecke.app.AudioService
 import de.tonbruecke.app.Player
+import de.tonbruecke.app.RecordFormat
+import de.tonbruecke.app.RecordQuality
 import de.tonbruecke.app.Recording
 import de.tonbruecke.app.Recordings
 import androidx.compose.foundation.Canvas
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 @Composable
 fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     val am = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val status by AudioEngine.status.collectAsStateWithLifecycle()
 
@@ -81,6 +87,8 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
     var selectedOut by remember { mutableStateOf(AudioDevices.systemDefaultOutput) }
     var gain by remember { mutableStateOf(1f) }
     var volume by remember { mutableStateOf(0.8f) }
+    var format by remember { mutableStateOf(RecordFormat.WAV) }
+    var quality by remember { mutableStateOf(RecordQuality.standard) }
     var recordings by remember { mutableStateOf(Recordings.list(ctx)) }
     val player = remember { Player() }
     var nowPlaying by remember { mutableStateOf<String?>(null) }
@@ -104,12 +112,15 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
         status.message?.let { notice = it; AudioEngine.clearMessage() }
     }
 
+    // Wichtig: in Ereignisbehandlungen immer AudioEngine.status.value lesen.
+    // `status` ist der Stand der letzten Darstellung und noch nicht
+    // nachgezogen, wenn hier gerade eben etwas umgeschaltet wurde.
     fun ensureChain(monitor: Boolean): Boolean {
         if (!hasMicPermission) {
             onRequestPermission()
             return false
         }
-        if (status.chainOpen) return true
+        if (AudioEngine.status.value.chainOpen) return true
         val err = AudioEngine.openChain(ctx, selectedIn, selectedOut, monitor)
         if (err != null) {
             notice = err
@@ -119,10 +130,22 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
         return true
     }
 
+    // Kette schliessen und Datei abschliessen koennen mehrere Sekunden dauern
+    // (MP3 muss den Rest ausspielen). Das gehoert vom Bedien-Thread herunter,
+    // sonst friert die Oberflaeche ein.
     fun closeIfIdle() {
-        if (!status.recording && !status.monitoring) {
-            AudioEngine.closeChain(ctx)
+        val live = AudioEngine.status.value
+        if (!live.recording && !live.monitoring) {
             AudioService.stop(ctx)
+            scope.launch { withContext(Dispatchers.IO) { AudioEngine.closeChain(ctx) } }
+        }
+    }
+
+    fun stopAndCollect() {
+        scope.launch {
+            withContext(Dispatchers.IO) { AudioEngine.stopRecording() }
+            recordings = withContext(Dispatchers.IO) { Recordings.list(ctx) }
+            closeIfIdle()
         }
     }
 
@@ -177,31 +200,72 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
             }
 
             item {
+                Panel(label = "Aufnahme") {
+                    Picker(
+                        label = "Dateiformat",
+                        items = RecordFormat.values().toList(),
+                        selected = format,
+                        enabled = !status.recording,
+                        title = { it.label },
+                        subtitle = { it.note },
+                        onSelect = { format = it }
+                    )
+                    if (format.compressed) {
+                        Spacer(Modifier.height(12.dp))
+                        Picker(
+                            label = "Datenrate",
+                            items = RecordQuality.values().toList(),
+                            selected = quality,
+                            enabled = !status.recording,
+                            title = { it.label },
+                            subtitle = { it.note },
+                            onSelect = { quality = it }
+                        )
+                    }
+                    if (status.recording) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Das Format lässt sich erst wieder wechseln, wenn die Aufnahme beendet ist.",
+                            color = Ton.InkMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp
+                        )
+                    } else if (format == RecordFormat.MP3 && status.chainOpen && status.sampleRate in 1..31999) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Bei ${status.sampleRate / 1000} kHz begrenzt das MP3-Verfahren die " +
+                                "Datenrate auf höchstens 160 kbit/s.",
+                            color = Ton.Lamp,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+                }
+            }
+
+            item {
                 Panel(label = "Pegel") {
                     SegmentMeter(status.peakLeft)
                     Spacer(Modifier.height(6.dp))
                     SegmentMeter(if (status.channelCount == 2) status.peakRight else status.peakLeft)
                     Spacer(Modifier.height(14.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.Bottom
-                    ) {
-                        Text(
-                            formatTime(status.elapsedMs),
-                            style = Numerals,
-                            color = if (status.recording) Ton.Signal else Ton.Ink
-                        )
-                        Text(
-                            if (status.chainOpen)
-                                "${status.sampleRate / 1000} kHz · " +
-                                    (if (status.channelCount == 2) "Stereo" else "Mono") + " · 16 Bit"
-                            else "bereit",
-                            color = Ton.InkMuted,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
+                    Text(
+                        if (status.chainOpen)
+                            "${status.sampleRate / 1000} kHz · " +
+                                (if (status.channelCount == 2) "Stereo" else "Mono") + " · 16 Bit"
+                        else "bereit",
+                        color = Ton.InkMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        formatTime(status.elapsedMs),
+                        style = Numerals,
+                        maxLines = 1,
+                        color = if (status.recording) Ton.Signal else Ton.Ink
+                    )
                     if (status.droppedChunks > 0) {
                         Spacer(Modifier.height(8.dp))
                         Text(
@@ -219,12 +283,11 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
                 Panel(label = "Steuerung") {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         RecordButton(recording = status.recording) {
-                            if (status.recording) {
-                                AudioEngine.stopRecording()
-                                recordings = Recordings.list(ctx)
-                                closeIfIdle()
-                            } else if (ensureChain(monitor = status.monitoring)) {
-                                AudioEngine.startRecording(Recordings.dir(ctx))?.let { notice = it }
+                            if (AudioEngine.status.value.recording) {
+                                stopAndCollect()
+                            } else if (ensureChain(monitor = AudioEngine.status.value.monitoring)) {
+                                AudioEngine.startRecording(Recordings.dir(ctx), format, quality)
+                                    ?.let { notice = it }
                             }
                         }
                         Spacer(Modifier.width(18.dp))
@@ -235,9 +298,14 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                status.currentFile ?: "speichert als WAV, unkomprimiert",
+                                status.currentFile ?: buildString {
+                                    append("speichert als ")
+                                    append(format.label)
+                                    if (format.compressed) append(", ${quality.label}")
+                                },
                                 color = Ton.InkMuted,
-                                fontSize = 12.sp
+                                fontSize = 12.sp,
+                                maxLines = 1
                             )
                         }
                     }
@@ -390,7 +458,6 @@ private fun Panel(label: String, content: @Composable ColumnScope.() -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DevicePicker(
     label: String,
@@ -398,6 +465,29 @@ private fun DevicePicker(
     selected: AudioDeviceItem,
     enabled: Boolean,
     onSelect: (AudioDeviceItem) -> Unit
+) {
+    Picker(
+        label = label,
+        items = items,
+        selected = selected,
+        enabled = enabled,
+        title = { it.name },
+        subtitle = { if (it.isSystemDefault) null else it.kind },
+        onSelect = onSelect
+    )
+}
+
+/** Ein Auswahlfeld im Stil der Geräteliste: Titel gross, Erläuterung klein darunter. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun <T> Picker(
+    label: String,
+    items: List<T>,
+    selected: T,
+    enabled: Boolean,
+    title: (T) -> String,
+    subtitle: (T) -> String?,
+    onSelect: (T) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
     Column {
@@ -408,7 +498,7 @@ private fun DevicePicker(
             onExpandedChange = { if (enabled) expanded = !expanded }
         ) {
             OutlinedTextField(
-                value = selected.name,
+                value = title(selected),
                 onValueChange = {},
                 readOnly = true,
                 enabled = enabled,
@@ -418,14 +508,18 @@ private fun DevicePicker(
                     .fillMaxWidth()
                     .menuAnchor(MenuAnchorType.PrimaryNotEditable)
             )
-            ExposedDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
+            ExposedDropdownMenu(
+                expanded = expanded && enabled,
+                onDismissRequest = { expanded = false }
+            ) {
                 items.forEach { item ->
+                    val sub = subtitle(item)
                     DropdownMenuItem(
                         text = {
                             Column {
-                                Text(item.name, color = Ton.Ink)
-                                if (!item.isSystemDefault) {
-                                    Text(item.kind, color = Ton.InkMuted, fontSize = 11.sp)
+                                Text(title(item), color = Ton.Ink)
+                                if (sub != null) {
+                                    Text(sub, color = Ton.InkMuted, fontSize = 11.sp)
                                 }
                             }
                         },

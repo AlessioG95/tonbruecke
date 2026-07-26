@@ -1,0 +1,10 @@
+Dieses Projekt liegt jetzt auf GitHub:
+
+    https://github.com/AlessioG95/tonbruecke
+
+Dort baut GitHub nach jeder Änderung automatisch die fertige App.
+Die aktuelle Datei zum Installieren liegt immer unter „Releases":
+
+    https://github.com/AlessioG95/tonbruecke/releases
+
+Dieser Ordner hier ist nur eine Kopie zum Nachschauen. Massgeblich ist GitHub.

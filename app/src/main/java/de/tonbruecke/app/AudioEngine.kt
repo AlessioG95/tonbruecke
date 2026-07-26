@@ -13,10 +13,13 @@ import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -46,6 +49,97 @@ object AudioEngine {
         val message: String? = null
     )
 
+    /**
+     * Nimmt die Bloecke vom Mikrofon entgegen und schreibt sie auf einem eigenen
+     * Thread weg. Damit kostet eine rechenintensive Kodierung wie MP3 keine Zeit
+     * im Lesetakt des Mikrofons.
+     */
+    private class WriterPump(
+        private val target: RecordingWriter,
+        private val sampleRate: Int,
+        private val channels: Int
+    ) {
+        // rund vier Sekunden Vorlauf bei 20-ms-Bloecken
+        private val queue = ArrayBlockingQueue<ByteArray>(200)
+        private val bytesPerFrame = 2 * maxOf(1, channels)
+
+        @Volatile private var accepting = true
+        @Volatile private var submittedFrames = 0L
+        @Volatile private var closedCleanly = false
+        @Volatile var failure: String? = null
+            private set
+
+        // Muss nach allen Feldern stehen: der Thread laeuft sofort los und
+        // wuerde sonst auf noch nicht gesetzte Werte treffen.
+        private val thread = Thread({ drain() }, "tonbruecke-writer").apply {
+            priority = Thread.NORM_PRIORITY + 1
+            start()
+        }
+
+        fun durationMs(): Long =
+            if (sampleRate <= 0) 0 else submittedFrames * 1000 / sampleRate
+
+        fun submit(data: ByteArray, length: Int) {
+            if (!accepting) return
+            if (queue.offer(data.copyOf(length))) {
+                submittedFrames += length / bytesPerFrame
+            } else if (failure == null) {
+                failure = "Die Kodierung kommt nicht hinterher. Versuch es mit " +
+                    "einer niedrigeren Datenrate oder nimm als WAV auf."
+            }
+        }
+
+        /**
+         * Beendet den Thread und gibt die fertige Datei zurueck. Geschlossen
+         * wird die Datei im Schreib-Thread selbst - haetten wir das hier
+         * gemacht, koennte gleichzeitig noch geschrieben werden.
+         *
+         * Laeuft ggf. mehrere Sekunden (MP3 muss den Rest ausspielen), gehoert
+         * also nicht auf den Oberflaechen-Thread.
+         */
+        fun finish(): File? {
+            accepting = false
+            thread.join()
+            return if (closedCleanly) target.file else null
+        }
+
+        private fun drain() {
+            try {
+                while (true) {
+                    val chunk = try {
+                        queue.poll(100, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        null
+                    }
+                    if (chunk == null) {
+                        if (!accepting) break
+                        continue
+                    }
+                    try {
+                        target.write(chunk, chunk.size)
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Schreiben fehlgeschlagen", t)
+                        failure = "Schreiben fehlgeschlagen: ${t.message}"
+                        accepting = false
+                        queue.clear()
+                        break
+                    }
+                }
+            } finally {
+                try {
+                    target.close()
+                    closedCleanly = true
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Datei schliessen fehlgeschlagen", t)
+                    if (failure == null) {
+                        failure = "Die Datei konnte nicht sauber abgeschlossen " +
+                            "werden: ${t.message}"
+                    }
+                }
+            }
+        }
+    }
+
     private val _status = MutableStateFlow(Status())
     val status: StateFlow<Status> = _status.asStateFlow()
 
@@ -62,7 +156,7 @@ object AudioEngine {
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var track: AudioTrack? = null
     private var worker: Thread? = null
-    @Volatile private var writer: WavWriter? = null
+    @Volatile private var pump: WriterPump? = null
 
     @Volatile private var active = false
     @Volatile private var monitorOn = false
@@ -120,14 +214,14 @@ object AudioEngine {
         }
         if (monitor) outTrack.play()
 
-        _status.value = _status.value.copy(
+        _status.update { it.copy(
             chainOpen = true,
             monitoring = monitor,
             sampleRate = setup.sampleRate,
             channelCount = setup.channelCount,
             droppedChunks = 0,
             message = null
-        )
+        ) }
 
         worker = Thread({ loop(setup.chunkBytes) }, "tonbruecke-io").apply {
             priority = Thread.MAX_PRIORITY
@@ -154,43 +248,45 @@ object AudioEngine {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         releaseSco(am)
 
-        _status.value = Status(message = _status.value.message)
+        _status.update { Status(message = it.message) }
     }
 
     // ------------------------------------------------------------ Aufnahme
 
-    fun startRecording(dir: File): String? {
+    fun startRecording(dir: File, format: RecordFormat, quality: RecordQuality): String? {
         val s = _status.value
         if (!s.chainOpen) return "Die Aufnahmekette ist nicht offen."
-        if (writer != null) return null
+        if (pump != null) return null
         if (!dir.exists()) dir.mkdirs()
         val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.GERMANY).format(Date())
-        val file = File(dir, "Aufnahme_$stamp.wav")
+        val file = File(dir, "Aufnahme_$stamp.${format.extension}")
         return try {
-            writer = WavWriter(file, s.sampleRate, s.channelCount)
-            _status.value = s.copy(recording = true, currentFile = file.name, elapsedMs = 0)
+            val target: RecordingWriter = when (format) {
+                RecordFormat.WAV -> WavWriter(file, s.sampleRate, s.channelCount)
+                RecordFormat.MP3 -> Mp3Writer(file, s.sampleRate, s.channelCount, quality.kbps)
+            }
+            pump = WriterPump(target, s.sampleRate, s.channelCount)
+            _status.update { it.copy(recording = true, currentFile = file.name, elapsedMs = 0) }
             null
         } catch (t: Throwable) {
-            "Datei konnte nicht angelegt werden: ${t.message}"
+            Log.e(TAG, "Aufnahme konnte nicht gestartet werden", t)
+            file.delete()
+            "Aufnahme konnte nicht gestartet werden: ${t.message}"
         }
     }
 
     fun stopRecording(): File? {
         val f = stopRecordingInternal()
-        _status.value = _status.value.copy(recording = false, currentFile = null, elapsedMs = 0)
+        _status.update { it.copy(recording = false, currentFile = null, elapsedMs = 0) }
         return f
     }
 
     private fun stopRecordingInternal(): File? {
-        val w = writer ?: return null
-        writer = null
-        return try {
-            w.close()
-            w.file
-        } catch (t: Throwable) {
-            Log.e(TAG, "WAV schliessen fehlgeschlagen", t)
-            null
-        }
+        val p = pump ?: return null
+        pump = null
+        val file = p.finish()
+        p.failure?.let { msg -> _status.update { it.copy(message = msg) } }
+        return file
     }
 
     fun setMonitoring(on: Boolean) {
@@ -199,7 +295,7 @@ object AudioEngine {
         try {
             if (on) t.play() else { t.pause(); t.flush() }
         } catch (_: Throwable) {}
-        _status.value = _status.value.copy(monitoring = on)
+        _status.update { it.copy(monitoring = on) }
     }
 
     // ------------------------------------------------------------- Interna
@@ -280,6 +376,8 @@ object AudioEngine {
         val buf = ByteArray(chunkBytes)
         var dropped = 0L
         var lastUi = 0L
+        var reportedFailure: String? = null
+        var lastReported: WriterPump? = null
 
         while (active) {
             val rec = recorder ?: break
@@ -288,15 +386,24 @@ object AudioEngine {
             } catch (t: Throwable) {
                 -1
             }
-            if (read <= 0) {
-                if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_DEAD_OBJECT) {
-                    _status.value = _status.value.copy(
-                        message = "Der Eingang wurde getrennt. Aufnahme wurde beendet."
+            if (read < 0) {
+                // Jeder negative Rueckgabewert ist ein Fehler: Geraet weg,
+                // ungueltiger Zustand oder eine Ausnahme oben. Weiterdrehen
+                // wuerde nur einen Kern auf Anschlag laufen lassen.
+                Log.w(TAG, "Lesen vom Eingang fehlgeschlagen (Code $read)")
+                stopRecordingInternal()
+                active = false
+                _status.update {
+                    it.copy(
+                        recording = false,
+                        currentFile = null,
+                        message = "Der Eingang wurde getrennt. Eine laufende " +
+                            "Aufnahme wurde gespeichert und beendet."
                     )
-                    active = false
                 }
-                continue
+                break
             }
+            if (read == 0) continue
 
             val gain = inputGain
             if (gain != 1.0f) applyGain(buf, read, gain)
@@ -330,30 +437,37 @@ object AudioEngine {
                 }
             }
 
-            val w = writer
-            if (w != null) {
-                try {
-                    w.write(buf, read)
-                } catch (t: Throwable) {
-                    _status.value = _status.value.copy(
-                        message = "Schreiben fehlgeschlagen: ${t.message}"
-                    )
-                    stopRecordingInternal()
-                }
-            }
+            val p = pump
+            p?.submit(buf, read)
 
             val now = System.currentTimeMillis()
             if (now - lastUi > 60) {
                 lastUi = now
-                val cur = _status.value
-                _status.value = cur.copy(
-                    peakLeft = peakL,
-                    peakRight = if (stereo) peakR else peakL,
-                    clipped = clip,
-                    droppedChunks = dropped,
-                    elapsedMs = writer?.durationMs() ?: 0,
-                    recording = writer != null
-                )
+                // Eine Stoerung nur einmal melden, sonst kaeme der Hinweis nach
+                // jedem Wegtippen sofort wieder. Bei einer neuen Aufnahme faengt
+                // die Zaehlung von vorn an.
+                if (p !== lastReported) {
+                    lastReported = p
+                    reportedFailure = null
+                }
+                val fresh = p?.failure
+                val newNote = if (fresh != null && fresh != reportedFailure) {
+                    reportedFailure = fresh
+                    fresh
+                } else {
+                    null
+                }
+                _status.update {
+                    it.copy(
+                        peakLeft = peakL,
+                        peakRight = if (stereo) peakR else peakL,
+                        clipped = clip,
+                        droppedChunks = dropped,
+                        elapsedMs = p?.durationMs() ?: it.elapsedMs,
+                        recording = p != null,
+                        message = newNote ?: it.message
+                    )
+                }
             }
         }
     }
@@ -399,7 +513,7 @@ object AudioEngine {
     }
 
     fun clearMessage() {
-        _status.value = _status.value.copy(message = null)
+        _status.update { it.copy(message = null) }
     }
 
     /** Nur fuer Geraete-Typen relevant: A2DP hat eine spuerbare Verzoegerung. */
