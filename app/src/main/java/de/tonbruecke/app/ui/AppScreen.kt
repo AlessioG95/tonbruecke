@@ -93,6 +93,7 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
     val player = remember { Player() }
     var nowPlaying by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
 
     // Geraeteliste aktuell halten, wenn USB oder Bluetooth dazukommt oder verschwindet.
     DisposableEffect(Unit) {
@@ -115,37 +116,60 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
     // Wichtig: in Ereignisbehandlungen immer AudioEngine.status.value lesen.
     // `status` ist der Stand der letzten Darstellung und noch nicht
     // nachgezogen, wenn hier gerade eben etwas umgeschaltet wurde.
-    fun ensureChain(monitor: Boolean): Boolean {
+    //
+    // Oeffnen, Schliessen und Abschliessen der Datei koennen mehrere Sekunden
+    // dauern - bei Bluetooth das Warten auf die Freisprechstrecke, bei MP3 das
+    // Ausspielen des Rests. Deshalb laeuft all das auf einem Hintergrund-Thread.
+    suspend fun ensureChain(monitor: Boolean): Boolean {
         if (!hasMicPermission) {
             onRequestPermission()
             return false
         }
         if (AudioEngine.status.value.chainOpen) return true
-        val err = AudioEngine.openChain(ctx, selectedIn, selectedOut, monitor)
+        busy = true
+        val err = try {
+            withContext(Dispatchers.IO) {
+                AudioEngine.openChain(ctx, selectedIn, selectedOut, monitor)
+            }
+        } catch (t: Throwable) {
+            "Der Eingang liess sich nicht öffnen: ${t.message}"
+        } finally {
+            busy = false
+        }
         if (err != null) {
             notice = err
             return false
         }
-        AudioService.start(ctx)
-        return true
+        return try {
+            AudioService.start(ctx)
+            true
+        } catch (t: Throwable) {
+            withContext(Dispatchers.IO) { AudioEngine.closeChain(ctx) }
+            notice = "Der Hintergrunddienst liess sich nicht starten: ${t.message}"
+            false
+        }
     }
 
-    // Kette schliessen und Datei abschliessen koennen mehrere Sekunden dauern
-    // (MP3 muss den Rest ausspielen). Das gehoert vom Bedien-Thread herunter,
-    // sonst friert die Oberflaeche ein.
-    fun closeIfIdle() {
+    suspend fun closeIfIdle() {
         val live = AudioEngine.status.value
         if (!live.recording && !live.monitoring) {
             AudioService.stop(ctx)
-            scope.launch { withContext(Dispatchers.IO) { AudioEngine.closeChain(ctx) } }
+            withContext(Dispatchers.IO) { AudioEngine.closeChain(ctx) }
         }
     }
 
     fun stopAndCollect() {
         scope.launch {
-            withContext(Dispatchers.IO) { AudioEngine.stopRecording() }
-            recordings = withContext(Dispatchers.IO) { Recordings.list(ctx) }
-            closeIfIdle()
+            busy = true
+            try {
+                withContext(Dispatchers.IO) { AudioEngine.stopRecording() }
+                recordings = withContext(Dispatchers.IO) { Recordings.list(ctx) }
+                closeIfIdle()
+            } catch (t: Throwable) {
+                notice = "Die Aufnahme liess sich nicht sauber beenden: ${t.message}"
+            } finally {
+                busy = false
+            }
         }
     }
 
@@ -282,26 +306,44 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
             item {
                 Panel(label = "Steuerung") {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        RecordButton(recording = status.recording) {
+                        RecordButton(recording = status.recording, enabled = !busy) {
                             if (AudioEngine.status.value.recording) {
                                 stopAndCollect()
-                            } else if (ensureChain(monitor = AudioEngine.status.value.monitoring)) {
-                                AudioEngine.startRecording(Recordings.dir(ctx), format, quality)
-                                    ?.let { notice = it }
+                            } else {
+                                scope.launch {
+                                    if (ensureChain(monitor = AudioEngine.status.value.monitoring)) {
+                                        withContext(Dispatchers.IO) {
+                                            AudioEngine.startRecording(
+                                                Recordings.dir(ctx), format, quality
+                                            )
+                                        }?.let { notice = it }
+                                    }
+                                }
                             }
                         }
                         Spacer(Modifier.width(18.dp))
+                        val running = status.currentFile
                         Column {
                             Text(
-                                if (status.recording) "Nimmt auf" else "Aufnahme starten",
+                                when {
+                                    busy -> "Einen Moment"
+                                    status.recording -> "Nimmt auf"
+                                    else -> "Aufnahme starten"
+                                },
                                 color = Ton.Ink,
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                status.currentFile ?: buildString {
-                                    append("speichert als ")
-                                    append(format.label)
-                                    if (format.compressed) append(", ${quality.label}")
+                                when {
+                                    busy && selectedIn.isBluetoothSco ->
+                                        "verbindet das Bluetooth-Mikrofon"
+                                    busy -> "Eingang wird geöffnet"
+                                    running != null -> running
+                                    else -> buildString {
+                                        append("speichert als ")
+                                        append(format.label)
+                                        if (format.compressed) append(", ${quality.label}")
+                                    }
                                 },
                                 color = Ton.InkMuted,
                                 fontSize = 12.sp,
@@ -327,12 +369,18 @@ fun AppScreen(hasMicPermission: Boolean, onRequestPermission: () -> Unit) {
                         }
                         Switch(
                             checked = status.monitoring,
+                            enabled = !busy,
                             onCheckedChange = { on ->
-                                if (on) {
-                                    if (ensureChain(monitor = true)) AudioEngine.setMonitoring(true)
-                                } else {
-                                    AudioEngine.setMonitoring(false)
-                                    closeIfIdle()
+                                scope.launch {
+                                    if (on) {
+                                        if (ensureChain(monitor = true)) {
+                                            AudioEngine.setMonitoring(true)
+                                        }
+                                    } else {
+                                        AudioEngine.setMonitoring(false)
+                                        busy = true
+                                        try { closeIfIdle() } finally { busy = false }
+                                    }
                                 }
                             },
                             colors = SwitchDefaults.colors(
@@ -567,20 +615,20 @@ private fun SegmentMeter(peak: Float) {
 }
 
 @Composable
-private fun RecordButton(recording: Boolean, onClick: () -> Unit) {
+private fun RecordButton(recording: Boolean, enabled: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .size(72.dp)
             .clip(CircleShape)
             .background(Ton.PanelEdge)
-            .clickable { onClick() },
+            .clickable(enabled = enabled) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
                 .size(if (recording) 26.dp else 44.dp)
                 .clip(if (recording) RoundedCornerShape(5.dp) else CircleShape)
-                .background(Ton.Signal)
+                .background(if (enabled) Ton.Signal else lerp(Ton.Signal, Ton.Chassis, 0.55f))
         )
     }
 }

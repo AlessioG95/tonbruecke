@@ -1,8 +1,12 @@
 package de.tonbruecke.app
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -10,6 +14,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +24,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
@@ -156,11 +163,12 @@ object AudioEngine {
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var track: AudioTrack? = null
     private var worker: Thread? = null
-    @Volatile private var pump: WriterPump? = null
+    private val pump = AtomicReference<WriterPump?>(null)
 
     @Volatile private var active = false
     @Volatile private var monitorOn = false
     @Volatile private var scoRequested = false
+    @Volatile private var savedAudioMode: Int? = null
 
     private val candidateRates = intArrayOf(48000, 44100, 32000, 16000)
 
@@ -179,7 +187,10 @@ object AudioEngine {
         if (active) return null
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-        prepareScoIfNeeded(am, input)
+        prepareScoIfNeeded(context, am, input)?.let { problem ->
+            releaseSco(am)
+            return problem
+        }
 
         val setup = negotiate(input) ?: run {
             releaseSco(am)
@@ -232,12 +243,14 @@ object AudioEngine {
 
     fun closeChain(context: Context) {
         active = false
-        worker?.join(1500)
+        // Erst stoppen, dann warten: sonst haengt der Lese-Thread womoeglich
+        // noch in read() fest, waehrend wir das Geraet schon freigeben.
+        try { recorder?.stop() } catch (_: Throwable) {}
+        worker?.join(2000)
         worker = null
 
         stopRecordingInternal()
 
-        try { recorder?.stop() } catch (_: Throwable) {}
         recorder?.release()
         recorder = null
 
@@ -256,7 +269,7 @@ object AudioEngine {
     fun startRecording(dir: File, format: RecordFormat, quality: RecordQuality): String? {
         val s = _status.value
         if (!s.chainOpen) return "Die Aufnahmekette ist nicht offen."
-        if (pump != null) return null
+        if (pump.get() != null) return null
         if (!dir.exists()) dir.mkdirs()
         val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.GERMANY).format(Date())
         val file = File(dir, "Aufnahme_$stamp.${format.extension}")
@@ -265,7 +278,7 @@ object AudioEngine {
                 RecordFormat.WAV -> WavWriter(file, s.sampleRate, s.channelCount)
                 RecordFormat.MP3 -> Mp3Writer(file, s.sampleRate, s.channelCount, quality.kbps)
             }
-            pump = WriterPump(target, s.sampleRate, s.channelCount)
+            pump.set(WriterPump(target, s.sampleRate, s.channelCount))
             _status.update { it.copy(recording = true, currentFile = file.name, elapsedMs = 0) }
             null
         } catch (t: Throwable) {
@@ -282,8 +295,8 @@ object AudioEngine {
     }
 
     private fun stopRecordingInternal(): File? {
-        val p = pump ?: return null
-        pump = null
+        // getAndSet, damit zwei Threads nicht dieselbe Aufnahme beenden.
+        val p = pump.getAndSet(null) ?: return null
         val file = p.finish()
         p.failure?.let { msg -> _status.update { it.copy(message = msg) } }
         return file
@@ -307,6 +320,41 @@ object AudioEngine {
         val chunkBytes: Int
     )
 
+    /**
+     * Abtastraten in der Reihenfolge, in der sie probiert werden. Meldet das
+     * Geraet selbst, was es kann - USB-Interfaces tun das meist -, kommt das
+     * zuerst dran. Sonst die uebliche Leiter von oben nach unten.
+     */
+    private fun ratesFor(input: AudioDeviceItem): IntArray {
+        val reported = input.info?.sampleRates
+            ?.filter { it in 8000..48000 }
+            ?.distinct()
+            ?.sortedDescending()
+            .orEmpty()
+        // Bluetooth-Mikrofone laufen ueber das Freisprechprofil und koennen
+        // nicht mehr als 16 kHz. Oben anzufangen kostet dort nur Zeit.
+        val fallback = if (input.isBluetoothSco) {
+            listOf(16000, 8000, 48000, 44100, 32000)
+        } else {
+            candidateRates.toList()
+        }
+        return (reported + fallback).distinct().toIntArray()
+    }
+
+    /** Kanalbelegungen, ebenfalls nach dem, was das Geraet meldet. */
+    private fun masksFor(input: AudioDeviceItem): IntArray {
+        val counts = input.info?.channelCounts?.toList().orEmpty()
+        return when {
+            counts.isNotEmpty() && !counts.contains(2) ->
+                intArrayOf(AudioFormat.CHANNEL_IN_MONO)
+            input.isBluetoothSco ->
+                intArrayOf(AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_IN_STEREO)
+            // Sonst stereo zuerst, damit USB-Interfaces beide Kanaele liefern.
+            else ->
+                intArrayOf(AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun negotiate(input: AudioDeviceItem): Setup? {
         val sources = intArrayOf(
@@ -314,10 +362,14 @@ object AudioEngine {
             MediaRecorder.AudioSource.MIC,
             MediaRecorder.AudioSource.VOICE_RECOGNITION
         )
-        // Bevorzugt stereo, damit USB-Interfaces beide Kanaele liefern.
-        val masks = intArrayOf(AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO)
+        val rates = ratesFor(input)
+        val masks = masksFor(input)
 
-        for (rate in candidateRates) {
+        // Wenn keine Kombination das gewaehlte Geraet annimmt, nehmen wir die
+        // erste, die ueberhaupt aufgeht - besser als gar keine Aufnahme.
+        var fallback: Setup? = null
+
+        for (rate in rates) {
             for (mask in masks) {
                 val minBuf = AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
                 if (minBuf <= 0) continue
@@ -332,14 +384,31 @@ object AudioEngine {
                     } catch (t: Throwable) {
                         null
                     }
-                    if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
-                        return Setup(rec, rate, channelCount, chunk)
+                    if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                        rec?.release()
+                        continue
                     }
-                    rec?.release()
+
+                    val setup = Setup(rec, rate, channelCount, chunk)
+                    // Das Geraet festlegen, BEVOR die Aufnahme laeuft. Nur so
+                    // gilt die ausgehandelte Rate wirklich fuer das gewaehlte
+                    // Mikrofon und nicht fuer das eingebaute.
+                    if (input.info == null || rec.setPreferredDevice(input.info)) {
+                        fallback?.record?.release()
+                        return setup
+                    }
+                    if (fallback == null) {
+                        fallback = setup
+                    } else {
+                        rec.release()
+                    }
                 }
             }
         }
-        return null
+        if (fallback != null) {
+            Log.w(TAG, "Eingang ${input.name} liess sich nicht fest zuweisen")
+        }
+        return fallback
     }
 
     private fun buildTrack(rate: Int, channelCount: Int, output: AudioDeviceItem): AudioTrack {
@@ -437,7 +506,7 @@ object AudioEngine {
                 }
             }
 
-            val p = pump
+            val p = pump.get()
             p?.submit(buf, read)
 
             val now = System.currentTimeMillis()
@@ -483,17 +552,90 @@ object AudioEngine {
         }
     }
 
-    // Bluetooth-Headset-Mikrofone laufen nur ueber SCO, nicht ueber A2DP.
-    private fun prepareScoIfNeeded(am: AudioManager, input: AudioDeviceItem) {
-        if (!input.isBluetoothSco) return
-        scoRequested = true
+    /**
+     * Bluetooth-Mikrofone laufen nicht ueber A2DP, sondern ueber das
+     * Freisprechprofil SCO. Das Umschalten dauert einen Moment, und wer nicht
+     * abwartet, landet still auf dem eingebauten Mikrofon. Deshalb wird hier
+     * gewartet, bis die Strecke wirklich steht.
+     *
+     * Blockiert bis zu fuenf Sekunden - gehoert also nicht auf den
+     * Oberflaechen-Thread.
+     */
+    private fun prepareScoIfNeeded(
+        context: Context,
+        am: AudioManager,
+        input: AudioDeviceItem
+    ): String? {
+        if (!input.isBluetoothSco) return null
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            input.info?.let { am.setCommunicationDevice(it) }
-        } else {
+            // Achtung: setCommunicationDevice() will das AUSGABE-Gerät des
+            // Headsets, nicht das Mikrofon. Das passende Mikrofon sucht das
+            // System dann selbst. Ein Eingangsgerät wird hier abgelehnt.
+            val target = am.availableCommunicationDevices
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                ?: return "Es ist kein Bluetooth-Headset als Sprechverbindung " +
+                    "angemeldet. Ist es eingeschaltet und verbunden?"
+            scoRequested = true
+            val accepted = try {
+                am.setCommunicationDevice(target)
+            } catch (t: Throwable) {
+                Log.e(TAG, "setCommunicationDevice fehlgeschlagen", t)
+                false
+            }
+            if (!accepted) {
+                return "Das Bluetooth-Headset liess sich nicht als Sprechverbindung " +
+                    "setzen. Belegt es gerade eine andere App?"
+            }
+            val deadline = System.currentTimeMillis() + 3000
+            while (System.currentTimeMillis() < deadline) {
+                if (am.communicationDevice?.id == target.id) return null
+                try { Thread.sleep(50) } catch (_: InterruptedException) { return null }
+            }
+            Log.w(TAG, "Umschalten auf ${input.name} nicht bestaetigt, versuche es trotzdem")
+            return null
+        }
+
+        scoRequested = true
+
+        // Android 8 bis 11: erst den Kommunikationsmodus setzen, dann SCO
+        // starten und auf die Bestaetigung des Systems warten.
+        val connected = CountDownLatch(1)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                @Suppress("DEPRECATION")
+                val state = intent?.getIntExtra(
+                    AudioManager.EXTRA_SCO_AUDIO_STATE,
+                    AudioManager.SCO_AUDIO_STATE_ERROR
+                ) ?: AudioManager.SCO_AUDIO_STATE_ERROR
+                if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) connected.countDown()
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        return try {
+            savedAudioMode = am.mode
+            @Suppress("DEPRECATION")
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
             @Suppress("DEPRECATION")
             am.startBluetoothSco()
-            @Suppress("DEPRECATION")
-            am.isBluetoothScoOn = true
+            if (connected.await(5, TimeUnit.SECONDS)) {
+                @Suppress("DEPRECATION")
+                am.isBluetoothScoOn = true
+                null
+            } else {
+                "Das Bluetooth-Mikrofon hat sich nicht gemeldet. Ist das Headset " +
+                    "eingeschaltet, gekoppelt und in Reichweite?"
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Bluetooth-Eingang fehlgeschlagen", t)
+            "Der Bluetooth-Eingang liess sich nicht oeffnen: ${t.message}"
+        } finally {
+            try { context.unregisterReceiver(receiver) } catch (_: Throwable) {}
         }
     }
 
@@ -510,6 +652,13 @@ object AudioEngine {
                 am.stopBluetoothSco()
             }
         } catch (_: Throwable) {}
+        savedAudioMode?.let {
+            try {
+                @Suppress("DEPRECATION")
+                am.mode = it
+            } catch (_: Throwable) {}
+        }
+        savedAudioMode = null
     }
 
     fun clearMessage() {
