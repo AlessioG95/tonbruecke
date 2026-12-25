@@ -1,12 +1,8 @@
 package de.tonbruecke.app
 
 import android.annotation.SuppressLint
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -14,19 +10,13 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -56,97 +46,6 @@ object AudioEngine {
         val message: String? = null
     )
 
-    /**
-     * Nimmt die Bloecke vom Mikrofon entgegen und schreibt sie auf einem eigenen
-     * Thread weg. Damit kostet eine rechenintensive Kodierung wie MP3 keine Zeit
-     * im Lesetakt des Mikrofons.
-     */
-    private class WriterPump(
-        private val target: RecordingWriter,
-        private val sampleRate: Int,
-        private val channels: Int
-    ) {
-        // rund vier Sekunden Vorlauf bei 20-ms-Bloecken
-        private val queue = ArrayBlockingQueue<ByteArray>(200)
-        private val bytesPerFrame = 2 * maxOf(1, channels)
-
-        @Volatile private var accepting = true
-        @Volatile private var submittedFrames = 0L
-        @Volatile private var closedCleanly = false
-        @Volatile var failure: String? = null
-            private set
-
-        // Muss nach allen Feldern stehen: der Thread laeuft sofort los und
-        // wuerde sonst auf noch nicht gesetzte Werte treffen.
-        private val thread = Thread({ drain() }, "tonbruecke-writer").apply {
-            priority = Thread.NORM_PRIORITY + 1
-            start()
-        }
-
-        fun durationMs(): Long =
-            if (sampleRate <= 0) 0 else submittedFrames * 1000 / sampleRate
-
-        fun submit(data: ByteArray, length: Int) {
-            if (!accepting) return
-            if (queue.offer(data.copyOf(length))) {
-                submittedFrames += length / bytesPerFrame
-            } else if (failure == null) {
-                failure = "Die Kodierung kommt nicht hinterher. Versuch es mit " +
-                    "einer niedrigeren Datenrate oder nimm als WAV auf."
-            }
-        }
-
-        /**
-         * Beendet den Thread und gibt die fertige Datei zurueck. Geschlossen
-         * wird die Datei im Schreib-Thread selbst - haetten wir das hier
-         * gemacht, koennte gleichzeitig noch geschrieben werden.
-         *
-         * Laeuft ggf. mehrere Sekunden (MP3 muss den Rest ausspielen), gehoert
-         * also nicht auf den Oberflaechen-Thread.
-         */
-        fun finish(): File? {
-            accepting = false
-            thread.join()
-            return if (closedCleanly) target.file else null
-        }
-
-        private fun drain() {
-            try {
-                while (true) {
-                    val chunk = try {
-                        queue.poll(100, TimeUnit.MILLISECONDS)
-                    } catch (_: InterruptedException) {
-                        null
-                    }
-                    if (chunk == null) {
-                        if (!accepting) break
-                        continue
-                    }
-                    try {
-                        target.write(chunk, chunk.size)
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "Schreiben fehlgeschlagen", t)
-                        failure = "Schreiben fehlgeschlagen: ${t.message}"
-                        accepting = false
-                        queue.clear()
-                        break
-                    }
-                }
-            } finally {
-                try {
-                    target.close()
-                    closedCleanly = true
-                } catch (t: Throwable) {
-                    Log.e(TAG, "Datei schliessen fehlgeschlagen", t)
-                    if (failure == null) {
-                        failure = "Die Datei konnte nicht sauber abgeschlossen " +
-                            "werden: ${t.message}"
-                    }
-                }
-            }
-        }
-    }
-
     private val _status = MutableStateFlow(Status())
     val status: StateFlow<Status> = _status.asStateFlow()
 
@@ -163,12 +62,11 @@ object AudioEngine {
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var track: AudioTrack? = null
     private var worker: Thread? = null
-    private val pump = AtomicReference<WriterPump?>(null)
+    @Volatile private var writer: WavWriter? = null
 
     @Volatile private var active = false
     @Volatile private var monitorOn = false
     @Volatile private var scoRequested = false
-    @Volatile private var savedAudioMode: Int? = null
 
     private val candidateRates = intArrayOf(48000, 44100, 32000, 16000)
 
@@ -187,10 +85,7 @@ object AudioEngine {
         if (active) return null
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-        prepareScoIfNeeded(context, am, input)?.let { problem ->
-            releaseSco(am)
-            return problem
-        }
+        prepareScoIfNeeded(am, input)
 
         val setup = negotiate(input) ?: run {
             releaseSco(am)
@@ -225,14 +120,14 @@ object AudioEngine {
         }
         if (monitor) outTrack.play()
 
-        _status.update { it.copy(
+        _status.value = _status.value.copy(
             chainOpen = true,
             monitoring = monitor,
             sampleRate = setup.sampleRate,
             channelCount = setup.channelCount,
             droppedChunks = 0,
             message = null
-        ) }
+        )
 
         worker = Thread({ loop(setup.chunkBytes) }, "tonbruecke-io").apply {
             priority = Thread.MAX_PRIORITY
@@ -243,14 +138,12 @@ object AudioEngine {
 
     fun closeChain(context: Context) {
         active = false
-        // Erst stoppen, dann warten: sonst haengt der Lese-Thread womoeglich
-        // noch in read() fest, waehrend wir das Geraet schon freigeben.
-        try { recorder?.stop() } catch (_: Throwable) {}
-        worker?.join(2000)
+        worker?.join(1500)
         worker = null
 
         stopRecordingInternal()
 
+        try { recorder?.stop() } catch (_: Throwable) {}
         recorder?.release()
         recorder = null
 
@@ -261,45 +154,43 @@ object AudioEngine {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         releaseSco(am)
 
-        _status.update { Status(message = it.message) }
+        _status.value = Status(message = _status.value.message)
     }
 
     // ------------------------------------------------------------ Aufnahme
 
-    fun startRecording(dir: File, format: RecordFormat, quality: RecordQuality): String? {
+    fun startRecording(dir: File): String? {
         val s = _status.value
         if (!s.chainOpen) return "Die Aufnahmekette ist nicht offen."
-        if (pump.get() != null) return null
+        if (writer != null) return null
         if (!dir.exists()) dir.mkdirs()
         val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.GERMANY).format(Date())
-        val file = File(dir, "Aufnahme_$stamp.${format.extension}")
+        val file = File(dir, "Aufnahme_$stamp.wav")
         return try {
-            val target: RecordingWriter = when (format) {
-                RecordFormat.WAV -> WavWriter(file, s.sampleRate, s.channelCount)
-                RecordFormat.MP3 -> Mp3Writer(file, s.sampleRate, s.channelCount, quality.kbps)
-            }
-            pump.set(WriterPump(target, s.sampleRate, s.channelCount))
-            _status.update { it.copy(recording = true, currentFile = file.name, elapsedMs = 0) }
+            writer = WavWriter(file, s.sampleRate, s.channelCount)
+            _status.value = s.copy(recording = true, currentFile = file.name, elapsedMs = 0)
             null
         } catch (t: Throwable) {
-            Log.e(TAG, "Aufnahme konnte nicht gestartet werden", t)
-            file.delete()
-            "Aufnahme konnte nicht gestartet werden: ${t.message}"
+            "Datei konnte nicht angelegt werden: ${t.message}"
         }
     }
 
     fun stopRecording(): File? {
         val f = stopRecordingInternal()
-        _status.update { it.copy(recording = false, currentFile = null, elapsedMs = 0) }
+        _status.value = _status.value.copy(recording = false, currentFile = null, elapsedMs = 0)
         return f
     }
 
     private fun stopRecordingInternal(): File? {
-        // getAndSet, damit zwei Threads nicht dieselbe Aufnahme beenden.
-        val p = pump.getAndSet(null) ?: return null
-        val file = p.finish()
-        p.failure?.let { msg -> _status.update { it.copy(message = msg) } }
-        return file
+        val w = writer ?: return null
+        writer = null
+        return try {
+            w.close()
+            w.file
+        } catch (t: Throwable) {
+            Log.e(TAG, "WAV schliessen fehlgeschlagen", t)
+            null
+        }
     }
 
     fun setMonitoring(on: Boolean) {
@@ -308,7 +199,7 @@ object AudioEngine {
         try {
             if (on) t.play() else { t.pause(); t.flush() }
         } catch (_: Throwable) {}
-        _status.update { it.copy(monitoring = on) }
+        _status.value = _status.value.copy(monitoring = on)
     }
 
     // ------------------------------------------------------------- Interna
@@ -320,41 +211,6 @@ object AudioEngine {
         val chunkBytes: Int
     )
 
-    /**
-     * Abtastraten in der Reihenfolge, in der sie probiert werden. Meldet das
-     * Geraet selbst, was es kann - USB-Interfaces tun das meist -, kommt das
-     * zuerst dran. Sonst die uebliche Leiter von oben nach unten.
-     */
-    private fun ratesFor(input: AudioDeviceItem): IntArray {
-        val reported = input.info?.sampleRates
-            ?.filter { it in 8000..48000 }
-            ?.distinct()
-            ?.sortedDescending()
-            .orEmpty()
-        // Bluetooth-Mikrofone laufen ueber das Freisprechprofil und koennen
-        // nicht mehr als 16 kHz. Oben anzufangen kostet dort nur Zeit.
-        val fallback = if (input.isBluetoothSco) {
-            listOf(16000, 8000, 48000, 44100, 32000)
-        } else {
-            candidateRates.toList()
-        }
-        return (reported + fallback).distinct().toIntArray()
-    }
-
-    /** Kanalbelegungen, ebenfalls nach dem, was das Geraet meldet. */
-    private fun masksFor(input: AudioDeviceItem): IntArray {
-        val counts = input.info?.channelCounts?.toList().orEmpty()
-        return when {
-            counts.isNotEmpty() && !counts.contains(2) ->
-                intArrayOf(AudioFormat.CHANNEL_IN_MONO)
-            input.isBluetoothSco ->
-                intArrayOf(AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_IN_STEREO)
-            // Sonst stereo zuerst, damit USB-Interfaces beide Kanaele liefern.
-            else ->
-                intArrayOf(AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO)
-        }
-    }
-
     @SuppressLint("MissingPermission")
     private fun negotiate(input: AudioDeviceItem): Setup? {
         val sources = intArrayOf(
@@ -362,14 +218,10 @@ object AudioEngine {
             MediaRecorder.AudioSource.MIC,
             MediaRecorder.AudioSource.VOICE_RECOGNITION
         )
-        val rates = ratesFor(input)
-        val masks = masksFor(input)
+        // Bevorzugt stereo, damit USB-Interfaces beide Kanaele liefern.
+        val masks = intArrayOf(AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO)
 
-        // Wenn keine Kombination das gewaehlte Geraet annimmt, nehmen wir die
-        // erste, die ueberhaupt aufgeht - besser als gar keine Aufnahme.
-        var fallback: Setup? = null
-
-        for (rate in rates) {
+        for (rate in candidateRates) {
             for (mask in masks) {
                 val minBuf = AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
                 if (minBuf <= 0) continue
@@ -384,31 +236,14 @@ object AudioEngine {
                     } catch (t: Throwable) {
                         null
                     }
-                    if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-                        rec?.release()
-                        continue
+                    if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                        return Setup(rec, rate, channelCount, chunk)
                     }
-
-                    val setup = Setup(rec, rate, channelCount, chunk)
-                    // Das Geraet festlegen, BEVOR die Aufnahme laeuft. Nur so
-                    // gilt die ausgehandelte Rate wirklich fuer das gewaehlte
-                    // Mikrofon und nicht fuer das eingebaute.
-                    if (input.info == null || rec.setPreferredDevice(input.info)) {
-                        fallback?.record?.release()
-                        return setup
-                    }
-                    if (fallback == null) {
-                        fallback = setup
-                    } else {
-                        rec.release()
-                    }
+                    rec?.release()
                 }
             }
         }
-        if (fallback != null) {
-            Log.w(TAG, "Eingang ${input.name} liess sich nicht fest zuweisen")
-        }
-        return fallback
+        return null
     }
 
     private fun buildTrack(rate: Int, channelCount: Int, output: AudioDeviceItem): AudioTrack {
@@ -445,8 +280,6 @@ object AudioEngine {
         val buf = ByteArray(chunkBytes)
         var dropped = 0L
         var lastUi = 0L
-        var reportedFailure: String? = null
-        var lastReported: WriterPump? = null
 
         while (active) {
             val rec = recorder ?: break
@@ -455,24 +288,15 @@ object AudioEngine {
             } catch (t: Throwable) {
                 -1
             }
-            if (read < 0) {
-                // Jeder negative Rueckgabewert ist ein Fehler: Geraet weg,
-                // ungueltiger Zustand oder eine Ausnahme oben. Weiterdrehen
-                // wuerde nur einen Kern auf Anschlag laufen lassen.
-                Log.w(TAG, "Lesen vom Eingang fehlgeschlagen (Code $read)")
-                stopRecordingInternal()
-                active = false
-                _status.update {
-                    it.copy(
-                        recording = false,
-                        currentFile = null,
-                        message = "Der Eingang wurde getrennt. Eine laufende " +
-                            "Aufnahme wurde gespeichert und beendet."
+            if (read <= 0) {
+                if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_DEAD_OBJECT) {
+                    _status.value = _status.value.copy(
+                        message = "Der Eingang wurde getrennt. Aufnahme wurde beendet."
                     )
+                    active = false
                 }
-                break
+                continue
             }
-            if (read == 0) continue
 
             val gain = inputGain
             if (gain != 1.0f) applyGain(buf, read, gain)
@@ -506,37 +330,30 @@ object AudioEngine {
                 }
             }
 
-            val p = pump.get()
-            p?.submit(buf, read)
+            val w = writer
+            if (w != null) {
+                try {
+                    w.write(buf, read)
+                } catch (t: Throwable) {
+                    _status.value = _status.value.copy(
+                        message = "Schreiben fehlgeschlagen: ${t.message}"
+                    )
+                    stopRecordingInternal()
+                }
+            }
 
             val now = System.currentTimeMillis()
             if (now - lastUi > 60) {
                 lastUi = now
-                // Eine Stoerung nur einmal melden, sonst kaeme der Hinweis nach
-                // jedem Wegtippen sofort wieder. Bei einer neuen Aufnahme faengt
-                // die Zaehlung von vorn an.
-                if (p !== lastReported) {
-                    lastReported = p
-                    reportedFailure = null
-                }
-                val fresh = p?.failure
-                val newNote = if (fresh != null && fresh != reportedFailure) {
-                    reportedFailure = fresh
-                    fresh
-                } else {
-                    null
-                }
-                _status.update {
-                    it.copy(
-                        peakLeft = peakL,
-                        peakRight = if (stereo) peakR else peakL,
-                        clipped = clip,
-                        droppedChunks = dropped,
-                        elapsedMs = p?.durationMs() ?: it.elapsedMs,
-                        recording = p != null,
-                        message = newNote ?: it.message
-                    )
-                }
+                val cur = _status.value
+                _status.value = cur.copy(
+                    peakLeft = peakL,
+                    peakRight = if (stereo) peakR else peakL,
+                    clipped = clip,
+                    droppedChunks = dropped,
+                    elapsedMs = writer?.durationMs() ?: 0,
+                    recording = writer != null
+                )
             }
         }
     }
@@ -552,90 +369,17 @@ object AudioEngine {
         }
     }
 
-    /**
-     * Bluetooth-Mikrofone laufen nicht ueber A2DP, sondern ueber das
-     * Freisprechprofil SCO. Das Umschalten dauert einen Moment, und wer nicht
-     * abwartet, landet still auf dem eingebauten Mikrofon. Deshalb wird hier
-     * gewartet, bis die Strecke wirklich steht.
-     *
-     * Blockiert bis zu fuenf Sekunden - gehoert also nicht auf den
-     * Oberflaechen-Thread.
-     */
-    private fun prepareScoIfNeeded(
-        context: Context,
-        am: AudioManager,
-        input: AudioDeviceItem
-    ): String? {
-        if (!input.isBluetoothSco) return null
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // Achtung: setCommunicationDevice() will das AUSGABE-Gerät des
-            // Headsets, nicht das Mikrofon. Das passende Mikrofon sucht das
-            // System dann selbst. Ein Eingangsgerät wird hier abgelehnt.
-            val target = am.availableCommunicationDevices
-                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
-                ?: return "Es ist kein Bluetooth-Headset als Sprechverbindung " +
-                    "angemeldet. Ist es eingeschaltet und verbunden?"
-            scoRequested = true
-            val accepted = try {
-                am.setCommunicationDevice(target)
-            } catch (t: Throwable) {
-                Log.e(TAG, "setCommunicationDevice fehlgeschlagen", t)
-                false
-            }
-            if (!accepted) {
-                return "Das Bluetooth-Headset liess sich nicht als Sprechverbindung " +
-                    "setzen. Belegt es gerade eine andere App?"
-            }
-            val deadline = System.currentTimeMillis() + 3000
-            while (System.currentTimeMillis() < deadline) {
-                if (am.communicationDevice?.id == target.id) return null
-                try { Thread.sleep(50) } catch (_: InterruptedException) { return null }
-            }
-            Log.w(TAG, "Umschalten auf ${input.name} nicht bestaetigt, versuche es trotzdem")
-            return null
-        }
-
+    // Bluetooth-Headset-Mikrofone laufen nur ueber SCO, nicht ueber A2DP.
+    private fun prepareScoIfNeeded(am: AudioManager, input: AudioDeviceItem) {
+        if (!input.isBluetoothSco) return
         scoRequested = true
-
-        // Android 8 bis 11: erst den Kommunikationsmodus setzen, dann SCO
-        // starten und auf die Bestaetigung des Systems warten.
-        val connected = CountDownLatch(1)
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(c: Context?, intent: Intent?) {
-                @Suppress("DEPRECATION")
-                val state = intent?.getIntExtra(
-                    AudioManager.EXTRA_SCO_AUDIO_STATE,
-                    AudioManager.SCO_AUDIO_STATE_ERROR
-                ) ?: AudioManager.SCO_AUDIO_STATE_ERROR
-                if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) connected.countDown()
-            }
-        }
-        ContextCompat.registerReceiver(
-            context,
-            receiver,
-            IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-        return try {
-            savedAudioMode = am.mode
-            @Suppress("DEPRECATION")
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            input.info?.let { am.setCommunicationDevice(it) }
+        } else {
             @Suppress("DEPRECATION")
             am.startBluetoothSco()
-            if (connected.await(5, TimeUnit.SECONDS)) {
-                @Suppress("DEPRECATION")
-                am.isBluetoothScoOn = true
-                null
-            } else {
-                "Das Bluetooth-Mikrofon hat sich nicht gemeldet. Ist das Headset " +
-                    "eingeschaltet, gekoppelt und in Reichweite?"
-            }
-        } catch (t: Throwable) {
-            Log.e(TAG, "Bluetooth-Eingang fehlgeschlagen", t)
-            "Der Bluetooth-Eingang liess sich nicht oeffnen: ${t.message}"
-        } finally {
-            try { context.unregisterReceiver(receiver) } catch (_: Throwable) {}
+            @Suppress("DEPRECATION")
+            am.isBluetoothScoOn = true
         }
     }
 
@@ -652,17 +396,10 @@ object AudioEngine {
                 am.stopBluetoothSco()
             }
         } catch (_: Throwable) {}
-        savedAudioMode?.let {
-            try {
-                @Suppress("DEPRECATION")
-                am.mode = it
-            } catch (_: Throwable) {}
-        }
-        savedAudioMode = null
     }
 
     fun clearMessage() {
-        _status.update { it.copy(message = null) }
+        _status.value = _status.value.copy(message = null)
     }
 
     /** Nur fuer Geraete-Typen relevant: A2DP hat eine spuerbare Verzoegerung. */

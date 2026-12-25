@@ -10,10 +10,10 @@ import java.nio.ByteOrder
  * Platzhaltern geschrieben und beim Schliessen mit den echten Laengen gepatcht.
  */
 class WavWriter(
-    override val file: File,
+    val file: File,
     private val sampleRate: Int,
     private val channels: Int
-) : RecordingWriter {
+) {
     private val bitsPerSample = 16
     private val raf = RandomAccessFile(file, "rw")
 
@@ -26,12 +26,19 @@ class WavWriter(
         raf.write(header(0))
     }
 
-    override fun write(data: ByteArray, length: Int) {
+    fun write(data: ByteArray, length: Int) {
         raf.write(data, 0, length)
         bytesWritten += length
     }
 
-    override fun close() {
+    /** Aufgenommene Dauer in Millisekunden. */
+    fun durationMs(): Long {
+        val bytesPerSecond = sampleRate.toLong() * channels * (bitsPerSample / 8)
+        if (bytesPerSecond == 0L) return 0
+        return bytesWritten * 1000 / bytesPerSecond
+    }
+
+    fun close() {
         try {
             raf.seek(0)
             raf.write(header(bytesWritten))

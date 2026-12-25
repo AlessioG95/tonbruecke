@@ -23,17 +23,9 @@ class AudioService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            // Abschliessen kann Sekunden dauern (MP3 spielt den Rest aus).
-            // Auf dem Hauptthread wuerde Android die App als haengend melden.
-            startInForeground()
-            Thread({
-                try {
-                    AudioEngine.stopRecording()
-                    AudioEngine.closeChain(applicationContext)
-                } finally {
-                    stopSelf()
-                }
-            }, "tonbruecke-stop").start()
+            AudioEngine.stopRecording()
+            AudioEngine.closeChain(this)
+            stopSelf()
             return START_NOT_STICKY
         }
         startInForeground()
