@@ -1,46 +1,86 @@
 package de.tonbruecke.app
 
+import android.content.Context
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 
-/** Ein auswaehlbares Ein- oder Ausgabegeraet. */
+/**
+ * Ein auswaehlbares Ein- oder Ausgabegeraet.
+ *
+ * [key] bleibt ueber Trennen und Wiederverbinden hinweg gleich; die ID, die
+ * Android vergibt, tut das nicht. [online] ist falsch bei einem gemerkten
+ * Geraet, das gerade nicht angeschlossen ist - [info] ist dann null.
+ */
 data class AudioDeviceItem(
-    val id: Int,
+    val key: String,
     val name: String,
     val kind: String,
     val type: Int,
+    val online: Boolean,
     val info: AudioDeviceInfo?
 ) {
-    val isSystemDefault: Boolean get() = id == -1
+    val isSystemDefault: Boolean get() = key == KEY_SYSTEM
     val isBluetoothA2dp: Boolean get() = type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
     val isBluetoothSco: Boolean get() = type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
     val isUsb: Boolean
         get() = type == AudioDeviceInfo.TYPE_USB_DEVICE ||
                 type == AudioDeviceInfo.TYPE_USB_HEADSET ||
                 type == AudioDeviceInfo.TYPE_USB_ACCESSORY
+
+    companion object {
+        const val KEY_SYSTEM = "system"
+    }
 }
 
 object AudioDevices {
 
-    val systemDefaultInput = AudioDeviceItem(-1, "Automatisch (System)", "Standard", -1, null)
-    val systemDefaultOutput = AudioDeviceItem(-1, "Automatisch (System)", "Standard", -1, null)
+    val systemDefaultInput = AudioDeviceItem(
+        AudioDeviceItem.KEY_SYSTEM, "Automatisch (System)", "Standard", -1, true, null
+    )
+    val systemDefaultOutput = AudioDeviceItem(
+        AudioDeviceItem.KEY_SYSTEM, "Automatisch (System)", "Standard", -1, true, null
+    )
 
-    fun inputs(am: AudioManager): List<AudioDeviceItem> =
-        listOf(systemDefaultInput) + am.getDevices(AudioManager.GET_DEVICES_INPUTS)
-            .filter { it.isSource }
+    fun inputs(context: Context, am: AudioManager): List<AudioDeviceItem> =
+        merge(context, am, true)
+
+    fun outputs(context: Context, am: AudioManager): List<AudioDeviceItem> =
+        merge(context, am, false)
+
+    /** Nur die gerade angeschlossenen Geraete, ohne die gemerkten. */
+    fun live(am: AudioManager, input: Boolean): List<AudioDeviceItem> {
+        val flag = if (input) AudioManager.GET_DEVICES_INPUTS else AudioManager.GET_DEVICES_OUTPUTS
+        return am.getDevices(flag)
+            .filter { if (input) it.isSource else it.isSink }
             .filter { it.type != AudioDeviceInfo.TYPE_TELEPHONY }
             .map { it.toItem() }
-            .distinctBy { it.id }
+            .distinctBy { it.key }
+    }
 
-    fun outputs(am: AudioManager): List<AudioDeviceItem> =
-        listOf(systemDefaultOutput) + am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            .filter { it.isSink }
-            .filter { it.type != AudioDeviceInfo.TYPE_TELEPHONY }
-            .map { it.toItem() }
-            .distinctBy { it.id }
+    /** Findet ein angeschlossenes Geraet zu einem gemerkten Schluessel. */
+    fun find(am: AudioManager, key: String, input: Boolean): AudioDeviceInfo? {
+        if (key == AudioDeviceItem.KEY_SYSTEM) return null
+        val flag = if (input) AudioManager.GET_DEVICES_INPUTS else AudioManager.GET_DEVICES_OUTPUTS
+        return am.getDevices(flag)
+            .filter { if (input) it.isSource else it.isSink }
+            .firstOrNull { it.stableKey() == key }
+    }
+
+    private fun merge(context: Context, am: AudioManager, input: Boolean): List<AudioDeviceItem> {
+        val online = live(am, input)
+        KnownDevices.remember(context, input, online)
+
+        val onlineKeys = online.map { it.key }.toSet()
+        val offline = KnownDevices.all(context, input)
+            .filterNot { onlineKeys.contains(it.key) }
+            .map { AudioDeviceItem(it.key, it.name, it.kind, it.type, false, null) }
+
+        val head = if (input) systemDefaultInput else systemDefaultOutput
+        return listOf(head) + online + offline
+    }
 
     /** Meldet Aenderungen, wenn ein USB-Interface oder Bluetooth-Lautsprecher dazukommt oder geht. */
     fun observe(am: AudioManager, onChange: () -> Unit): AudioDeviceCallback {
@@ -52,6 +92,11 @@ object AudioDevices {
         return cb
     }
 
+    private fun AudioDeviceInfo.stableKey(): String {
+        val product = productName?.toString()?.trim().orEmpty()
+        return "$type|$product"
+    }
+
     private fun AudioDeviceInfo.toItem(): AudioDeviceItem {
         val kind = typeLabel(type)
         val product = productName?.toString()?.trim().orEmpty()
@@ -60,7 +105,7 @@ object AudioDevices {
             product.equals(kind, ignoreCase = true) -> kind
             else -> "$product – $kind"
         }
-        return AudioDeviceItem(id, name, kind, type, this)
+        return AudioDeviceItem(stableKey(), name, kind, type, true, this)
     }
 
     private fun typeLabel(type: Int): String = when (type) {

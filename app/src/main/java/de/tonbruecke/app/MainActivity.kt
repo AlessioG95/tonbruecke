@@ -66,7 +66,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         // Die Kette laeuft bewusst weiter, solange der Vordergrund-Dienst aktiv ist.
-        if (!AudioEngine.status.value.chainOpen) {
+        val live = AudioEngine.status.value
+        if (!live.recording && !live.monitoring) {
             AudioService.stop(this)
         }
     }
